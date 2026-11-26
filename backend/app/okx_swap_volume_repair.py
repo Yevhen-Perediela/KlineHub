@@ -26,6 +26,9 @@ from decimal import Decimal
 
 from sqlalchemy import and_, bindparam, func, select, update
 
+import httpx
+
+from .config import settings
 from .db import SessionLocal, engine
 from .exchanges.okx import OkxAdapter, OkxRateLimitError
 from .models import Candle
@@ -65,6 +68,22 @@ async def load_series(symbol: str | None, interval: str | None) -> list[tuple]:
     )
     async with SessionLocal() as db:
         return list((await db.execute(stmt)).all())
+
+
+async def load_linear_unit_contracts() -> set[str]:
+    """instIds of linear SWAPs with ctVal == 1: there ``vol`` already equals ``volCcy``,
+    so stored volume is correct and the series can be skipped."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.get(
+            f"{settings.okx_rest_url}/api/v5/public/instruments", params={"instType": "SWAP"}
+        )
+        response.raise_for_status()
+        rows = response.json().get("data") or []
+    return {
+        str(row["instId"]).upper()
+        for row in rows
+        if row.get("ctType") == "linear" and row.get("ctVal") and Decimal(str(row["ctVal"])) == 1
+    }
 
 
 async def fetch_window(adapter: OkxAdapter, *, symbol: str, interval: str, basis: str,
@@ -170,9 +189,14 @@ async def run(args: argparse.Namespace, stop: asyncio.Event) -> None:
         return
 
     adapter = OkxAdapter()
+    unit_contracts = set() if args.no_skip_unit else await load_linear_unit_contracts()
     for symbol, interval, basis, first_open, last_open, count in series:
         if stop.is_set():
             break
+        if symbol.upper() in unit_contracts:
+            log.info("Skipping %s %s %s: linear ctVal=1, stored volume already in base coin",
+                     symbol, interval, basis)
+            continue
         if interval not in OkxAdapter.INTERVAL_MAP:
             log.warning("Skipping %s %s: interval not native on OKX", symbol, interval)
             continue
@@ -197,6 +221,8 @@ async def main() -> None:
     parser.add_argument("--interval", help="Limit to one stored interval, e.g. 1h")
     parser.add_argument("--window", type=int, default=300, help="Bars per REST window (1..1000)")
     parser.add_argument("--dry-run", action="store_true", help="Fetch from OKX but do not write")
+    parser.add_argument("--no-skip-unit", action="store_true",
+                        help="Also re-check linear SWAPs with ctVal=1 (normally skipped)")
     parser.add_argument("--keep-redis", action="store_true", help="Do not delete Redis keys afterwards")
     args = parser.parse_args()
     if not 1 <= args.window <= 1000:
