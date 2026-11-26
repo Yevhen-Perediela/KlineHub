@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     coinmarketcap_api_key: str | None = None
     coinmarketcap_api_url: str = "https://pro-api.coinmarketcap.com"
     coinmarketcap_listings_limit: int = 500
+    coinmarketcap_cache_path: str = "data/coinmarketcap_top_bases.json"
 
     klines_profiling_enabled: bool = False
     backfill_profiling_enabled: bool = False

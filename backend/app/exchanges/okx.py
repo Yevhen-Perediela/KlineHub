@@ -323,6 +323,9 @@ class OkxAdapter(ProviderAdapter):
     ) -> dict[str, Any] | None:
         if not isinstance(row, list) or len(row) < 6:
             return None
+        volume = OkxAdapter._row_volume(row=row, symbol=symbol)
+        if volume is None:
+            return None
 
         open_time = int(row[0])
         close_time = next_interval_open(open_time, interval) - 1
@@ -340,11 +343,26 @@ class OkxAdapter(ProviderAdapter):
             "high": str(row[2]),
             "low": str(row[3]),
             "close": str(row[4]),
-            "volume": str(row[5]),
+            "volume": volume,
             "is_closed": is_closed,
             "finality_known": len(row) > 8 and confirm in {"0", "1"},
             "source": source,
         }
+
+    @staticmethod
+    def _row_volume(*, row: list[Any], symbol: str) -> str | None:
+        """Return candle volume in the base coin.
+
+        OKX candle rows are ``[ts, o, h, l, c, vol, volCcy, volCcyQuote, confirm]``.
+        For SPOT, ``vol`` is already the base coin (``volCcy`` is the quote coin).
+        For SWAP, ``vol`` is a contract count and ``volCcy`` is the base coin for
+        both linear (``BTC-USDT-SWAP``) and inverse (``BTC-USD-SWAP``) contracts.
+        """
+        if not symbol.upper().endswith("-SWAP"):
+            return str(row[5])
+        if len(row) < 7 or row[6] in (None, ""):
+            return None
+        return str(row[6])
 
     @staticmethod
     def _oldest_open_time(rows: list[Any]) -> int | None:

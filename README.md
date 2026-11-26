@@ -118,6 +118,7 @@ Provider adapters may support only a subset of these intervals natively. In part
 - Uses OKX native instrument IDs internally, for example `BTC-USDT` and `BTC-USDT-SWAP`
 - Accepts compact aliases such as `BTCUSDT` on pair creation and kline requests when they resolve unambiguously
 - Uses UTC OKX daily, weekly, and monthly candle intervals to match KlineHub UTC aggregation boundaries
+- `volume` is always in the base coin, matching other providers. For SWAP (`market=futures`) KlineHub uses OKX `volCcy` (row index 6), not `vol` (contract count); this holds for linear (`BTC-USDT-SWAP`) and inverse (`BTC-USD-SWAP`) swaps. For spot, OKX `vol` (index 5) is already the base coin and is used as-is.
 
 #### OANDA
 
@@ -772,6 +773,8 @@ Refreshes tracked pairs from ranked crypto bases and curated OANDA instruments.
 
 For Bybit, the service fetches `spot` and `futures` instruments from Bybit `instruments-info`, filters active `Trading` instruments by quote coin, matches them to CoinMarketCap-ranked base assets, then adds, resumes, pauses, or deletes tracked pairs according to the selected mode.
 
+The CoinMarketCap base ranking is fetched **once** and stored in `COINMARKETCAP_CACHE_PATH` (default `data/coinmarketcap_top_bases.json`, i.e. `backend/data/` on the host via the bind mount). Later refreshes reuse the stored ranking and do not call CoinMarketCap unless `refresh_coinmarketcap=true` is sent. If an explicit refresh fails (e.g. HTTP 429), the stored ranking is kept and used. If there is no stored ranking and CoinMarketCap is unavailable, the endpoint returns `503`.
+
 #### Request
 
 ```http
@@ -785,6 +788,7 @@ Content-Type: application/json
 | --- | --- | --- | --- |
 | `dry_run` | boolean | `false` | Preview changes without applying them |
 | `mode` | string | `pause` | What to do with stale tracked pairs: `pause` or `delete` |
+| `refresh_coinmarketcap` | boolean | `false` | Re-fetch the CoinMarketCap ranking instead of using the stored one (falls back to the stored one on failure) |
 | `crypto_interval` | string | `1h` | Interval for Binance, Bybit, and OKX tracked pairs |
 | `oanda_interval` | string | `1m` | OANDA tracked interval; must be `1m` |
 | `bybit.quotes` | array | `["USDT", "USDC"]` | Quote coins accepted for Bybit candidates |
@@ -1619,6 +1623,25 @@ constraints, or obsolete unique keys that prevent parallel bases. No automatic
 repair can restore provenance or candles already deleted by older migrations.
 The load heuristic sees query activity, not disk pressure: tune delays conservatively
 and stop the worker if production latency rises.
+
+## OKX SWAP volume repair
+
+Builds before the base-coin volume fix stored OKX SWAP `volume` as a contract
+count. After deploying the fix, rewrite stored history from OKX REST and drop
+the OKX futures open/last/recent/rest-open Redis keys (pattern delete, never a
+flush):
+
+```sh
+docker compose run --rm price-basis-worker python -m app.okx_swap_volume_repair plan
+docker compose run --rm price-basis-worker python -m app.okx_swap_volume_repair repair --dry-run --symbol BTC-USDT-SWAP --interval 1h
+docker compose run --rm price-basis-worker python -m app.okx_swap_volume_repair repair
+docker compose run --rm price-basis-worker python -m app.okx_swap_volume_repair redis-only
+```
+
+Only the `volume` column of existing rows is changed. The repair is
+idempotent (values always come from OKX, never from multiplying stored values),
+can be limited with `--symbol` / `--interval`, and can be stopped and re-run.
+Rows OKX no longer returns are left unchanged.
 
 ## Klines lookup caches and performance verification
 

@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import os
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -24,6 +28,12 @@ from ..schemas import (
 from .backfill_service import BackfillService
 from .exchange_limit_service import record_http_error, record_http_response
 from .stream_manager import StreamManager
+
+logger = logging.getLogger(__name__)
+
+
+class CoinMarketCapUnavailableError(RuntimeError):
+    """CoinMarketCap ranking could not be fetched and no stored ranking exists."""
 
 
 @dataclass(frozen=True)
@@ -94,6 +104,8 @@ class PopularPairsService:
         self.session_factory = session_factory
         self.backfill_service = backfill_service
         self.stream_manager = stream_manager
+        self._top_bases: list[str] | None = None
+        self._top_bases_lock = asyncio.Lock()
 
     async def refresh_popular_pairs(
         self,
@@ -160,6 +172,7 @@ class PopularPairsService:
     ) -> dict[PairKey, DesiredPair]:
         crypto_interval = payload.crypto_interval
         oanda_interval = payload.oanda_interval
+        top_bases = await self._get_top_bases(refresh=payload.refresh_coinmarketcap)
 
         tasks = [
             self._build_ranked_crypto_pairs(
@@ -168,6 +181,7 @@ class PopularPairsService:
                 quotes=payload.binance.quotes,
                 base_limit=payload.binance.spot_base_limit,
                 interval=crypto_interval,
+                top_bases=top_bases,
             ),
             self._build_ranked_crypto_pairs(
                 exchange="binance",
@@ -175,6 +189,7 @@ class PopularPairsService:
                 quotes=payload.binance.quotes,
                 base_limit=payload.binance.futures_base_limit,
                 interval=crypto_interval,
+                top_bases=top_bases,
             ),
             self._build_ranked_crypto_pairs(
                 exchange="bybit",
@@ -182,6 +197,7 @@ class PopularPairsService:
                 quotes=payload.bybit.quotes,
                 base_limit=payload.bybit.spot_base_limit,
                 interval=crypto_interval,
+                top_bases=top_bases,
             ),
             self._build_ranked_crypto_pairs(
                 exchange="bybit",
@@ -189,6 +205,7 @@ class PopularPairsService:
                 quotes=payload.bybit.quotes,
                 base_limit=payload.bybit.futures_base_limit,
                 interval=crypto_interval,
+                top_bases=top_bases,
             ),
             self._build_ranked_crypto_pairs(
                 exchange="okx",
@@ -196,6 +213,7 @@ class PopularPairsService:
                 quotes=payload.okx.quotes,
                 base_limit=payload.okx.spot_base_limit,
                 interval=crypto_interval,
+                top_bases=top_bases,
             ),
             self._build_ranked_crypto_pairs(
                 exchange="okx",
@@ -203,6 +221,7 @@ class PopularPairsService:
                 quotes=payload.okx.quotes,
                 base_limit=payload.okx.futures_base_limit,
                 interval=crypto_interval,
+                top_bases=top_bases,
             ),
             self._build_oanda_pairs(
                 market="forex",
@@ -231,6 +250,7 @@ class PopularPairsService:
         quotes: list[str],
         base_limit: int,
         interval: str,
+        top_bases: list[str],
     ) -> list[DesiredPair]:
         normalized_quotes = [quote.upper() for quote in quotes]
         ranked_bases = await self._rank_crypto_bases(
@@ -238,6 +258,7 @@ class PopularPairsService:
             market=market,
             quotes=normalized_quotes,
             base_limit=base_limit,
+            top_bases=top_bases,
         )
         group = f"{exchange}_{market}"
         pairs: list[DesiredPair] = []
@@ -305,9 +326,9 @@ class PopularPairsService:
         market: str,
         quotes: list[str],
         base_limit: int,
+        top_bases: list[str],
     ) -> list[RankedBase]:
-        cmc_bases = await self._fetch_coinmarketcap_top_bases()
-        target_bases = cmc_bases[:base_limit]
+        target_bases = top_bases[:base_limit]
         candidates = await self._fetch_exchange_candidates(
             exchange=exchange,
             market=market,
@@ -404,6 +425,78 @@ class PopularPairsService:
             ]
 
         raise ValueError(f"Unsupported crypto provider: {exchange}")
+
+    async def _get_top_bases(self, *, refresh: bool = False) -> list[str]:
+        """Return the stored CoinMarketCap ranking; hit CMC only when nothing is stored
+        or an explicit refresh is requested. A failed refresh keeps the stored ranking."""
+        async with self._top_bases_lock:
+            if self._top_bases is None:
+                self._top_bases = self._load_stored_top_bases()
+
+            if self._top_bases and not refresh:
+                return self._top_bases
+
+            try:
+                fetched = await self._fetch_coinmarketcap_top_bases()
+            except Exception as exc:
+                if self._top_bases:
+                    logger.warning(
+                        "CoinMarketCap refresh failed, keeping stored ranking (%d bases): %s",
+                        len(self._top_bases),
+                        exc,
+                    )
+                    return self._top_bases
+                raise CoinMarketCapUnavailableError(
+                    f"CoinMarketCap ranking unavailable and no stored ranking: {exc}"
+                ) from exc
+
+            if not fetched:
+                if self._top_bases:
+                    logger.warning("CoinMarketCap returned no bases, keeping stored ranking")
+                    return self._top_bases
+                raise CoinMarketCapUnavailableError("CoinMarketCap returned no bases")
+
+            self._store_top_bases(fetched)
+            self._top_bases = fetched
+            return fetched
+
+    @staticmethod
+    def _cache_path() -> Path:
+        return Path(settings.coinmarketcap_cache_path)
+
+    def _load_stored_top_bases(self) -> list[str]:
+        path = self._cache_path()
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError) as exc:
+            logger.warning("Cannot read stored CoinMarketCap ranking %s: %s", path, exc)
+            return []
+        bases = payload.get("bases") if isinstance(payload, dict) else None
+        if not isinstance(bases, list):
+            return []
+        return [str(item).upper() for item in bases if item]
+
+    def _store_top_bases(self, bases: list[str]) -> None:
+        path = self._cache_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = path.with_suffix(path.suffix + ".tmp")
+            tmp_path.write_text(
+                json.dumps(
+                    {
+                        "fetched_at": datetime.now(timezone.utc).isoformat(),
+                        "source": "coinmarketcap",
+                        "bases": bases,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            logger.warning("Cannot store CoinMarketCap ranking to %s: %s", path, exc)
 
     async def _fetch_coinmarketcap_top_bases(self) -> list[str]:
         api_key = settings.coinmarketcap_api_key

@@ -160,6 +160,7 @@ class RefreshPopularPairsOandaConfig(BaseModel):
 class RefreshPopularPairsRequest(BaseModel):
     dry_run: bool = False
     mode: Literal["pause", "delete"] = "pause"
+    refresh_coinmarketcap: bool = False
     crypto_interval: str = "1h"
     oanda_interval: str = "1m"
     binance: RefreshPopularPairsBinanceConfig = Field(default_factory=RefreshPopularPairsBinanceConfig)
